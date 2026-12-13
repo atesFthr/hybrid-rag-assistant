@@ -1,0 +1,13 @@
+.git
+.github
+.venv
+.env
+__pycache__
+*.pyc
+.pytest_cache
+.ruff_cache
+data/storage
+data/logs
+eval/report.md
+*.docx
+PROJECT_BLUEPRINT.md

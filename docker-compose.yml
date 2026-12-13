@@ -1,0 +1,61 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: hybrid-rag-api
+    # Секреты (LLM_API_KEY) передаются ТОЛЬКО в контейнер бэкенда
+    env_file:
+      - .env
+    environment:
+      QDRANT_PATH: /app/data/storage/qdrant
+      BM25_PATH: /app/data/storage/bm25_index.pkl
+      REGISTRY_PATH: /app/data/storage/doc_registry.json
+    command: ["uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data/storage:/app/data/storage
+      - model_cache:/app/.cache
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+
+  ui:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: hybrid-rag-ui
+    # Zero-Trust для клиента: .env с LLM_API_KEY сюда НЕ монтируется
+    environment:
+      BACKEND_URL: http://api:8000
+      UI_HTTP_TIMEOUT_SEC: "60.0"
+      UI_STREAM_TIMEOUT_SEC: "180.0"
+    command:
+      [
+        "streamlit",
+        "run",
+        "ui/app.py",
+        "--server.address=0.0.0.0",
+        "--server.port=8501",
+        "--server.headless=true",
+      ]
+    ports:
+      - "8501:8501"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  model_cache:

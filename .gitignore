@@ -1,0 +1,30 @@
+# Python & virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Secrets & local configuration
+.env
+
+# Local vector storage, indexes, logs, and model caches
+data/storage/
+data/logs/
+.fastembed_cache/
+
+# Generated evaluation artifacts
+eval/report.md
+
+# Personal files & temporary Office lock files
+*Резюме*
+*резюме*
+~$*
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

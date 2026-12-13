@@ -92,6 +92,7 @@ def _create_test_client(
     log_path = tmp_path / "logs" / "app.jsonl"
     settings = Settings(
         _env_file=None,
+        llm_provider="limitdeck",
         llm_api_key=SecretStr("ldai_super_secret_should_never_leak"),
         llm_model="test-model",
         rerank_min_score=0.2,

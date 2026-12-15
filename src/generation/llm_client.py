@@ -210,6 +210,7 @@ class AsyncLLMClient:
         target_model = model or self._default_model()
         target_max_tokens = max_tokens or self._settings.max_tokens_output
         idem_key = idempotency_key or f"rag-{uuid.uuid4().hex}"
+        timed_out_in_flight = False
 
         for attempt in range(self._settings.llm_max_retries + 1):
             started_at = time.perf_counter()
@@ -247,9 +248,25 @@ class AsyncLLMClient:
                     total_tokens=total_tokens,
                 )
             except Exception as exc:  # noqa: BLE001
-                retryable = self._is_retryable(exc)
+                is_timeout = isinstance(exc, (APITimeoutError, asyncio.TimeoutError))
+                if is_timeout:
+                    timed_out_in_flight = True
+
+                # If our prior attempt timed out locally, LimitDeckAI may still be finishing
+                # the same Idempotency-Key on the server (409 in-flight). Poll gently instead
+                # of failing immediately, while real 409 on attempt 0 never retries.
+                is_inflight_409 = (
+                    timed_out_in_flight
+                    and attempt > 0
+                    and isinstance(exc, APIStatusError)
+                    and exc.status_code == 409
+                )
+                retryable = self._is_retryable(exc) or is_inflight_409
                 if retryable and attempt < self._settings.llm_max_retries:
-                    await asyncio.sleep(self._backoff_delay(attempt))
+                    delay = self._backoff_delay(attempt)
+                    if is_timeout or is_inflight_409:
+                        delay = max(delay, 3.0 * (attempt + 1))
+                    await asyncio.sleep(delay)
                     continue
                 raise self._map_exception(
                     exc,

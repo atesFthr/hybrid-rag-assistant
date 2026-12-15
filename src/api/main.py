@@ -24,6 +24,8 @@ from src.generation.llm_client import (
 )
 from src.generation.rag_graph import extract_used_citations, summarize_used_chunks
 from src.schemas import (
+    FeedbackRequest,
+    FeedbackResponse,
     IngestResponse,
     QueryRequest,
     QueryResponse,
@@ -176,6 +178,7 @@ def create_app(
         try:
             yield
         finally:
+            svc.langfuse_tracer.shutdown()
             close_llm = getattr(svc.llm_client, "close", None)
             if callable(close_llm):
                 await close_llm()
@@ -374,6 +377,7 @@ def create_app(
             llm_model_configured=configured,
             embedding_model=cfg.embedding_model,
             reranker_model=cfg.reranker_model,
+            langfuse_enabled=svc.langfuse_tracer.enabled,
         )
 
     @app.post("/ingest/file", response_model=IngestResponse)
@@ -547,6 +551,48 @@ def create_app(
         entries = await asyncio.to_thread(_read_recent_logs, svc.settings.log_file_path, capped)
         return {"log_file": str(svc.settings.log_file_path), "entries": entries}
 
+    def _resolve_session_and_user(
+        request: Request,
+        role: UserRole,
+        explicit_session_id: str | None = None,
+    ) -> tuple[str | None, str]:
+        session_id = (
+            explicit_session_id
+            or request.headers.get("X-Session-ID")
+            or request.headers.get("X-Client-ID")
+        )
+        client_id = request.headers.get("X-Client-ID") or (
+            request.client.host if request.client else "unknown"
+        )
+        return session_id, f"{role}:{client_id}"
+
+    @app.post("/feedback", response_model=FeedbackResponse)
+    async def submit_feedback(
+        request: Request,
+        payload: FeedbackRequest,
+        role: Annotated[UserRole, Depends(require_roles("admin", "seller", "buyer"))],
+        svc: Annotated[AppServices, Depends(get_services)],
+    ) -> FeedbackResponse:
+        """Persist user satisfaction score (+1 / -1) in JSONL logs and Langfuse."""
+        session_id, _ = _resolve_session_and_user(request, role, payload.session_id)
+        log_event(
+            payload.trace_id,
+            "user_feedback",
+            role=role,
+            session_id=session_id,
+            score=payload.score,
+            comment=payload.comment or "",
+        )
+        synced = await asyncio.to_thread(
+            svc.langfuse_tracer.record_user_feedback,
+            app_trace_id=payload.trace_id,
+            score=float(payload.score),
+            comment=payload.comment,
+            role=role,
+            session_id=session_id,
+        )
+        return FeedbackResponse(ok=True, trace_id=payload.trace_id, langfuse_synced=synced)
+
     @app.post("/query", response_model=QueryResponse)
     async def query_rag(
         request: Request,
@@ -555,9 +601,16 @@ def create_app(
         svc: Annotated[AppServices, Depends(get_services)],
     ) -> QueryResponse:
         trace_id = _get_trace_id(request)
-        log_event(trace_id, "query_start", role=role)
+        session_id, user_id = _resolve_session_and_user(request, role, payload.session_id)
+        log_event(trace_id, "query_start", role=role, session_id=session_id)
         try:
-            return await svc.rag.answer_query(payload, trace_id=trace_id)
+            return await svc.rag.answer_query(
+                payload,
+                trace_id=trace_id,
+                role=role,
+                session_id=session_id,
+                user_id=user_id,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -569,7 +622,8 @@ def create_app(
         svc: Annotated[AppServices, Depends(get_services)],
     ) -> StreamingResponse:
         trace_id = _get_trace_id(request)
-        log_event(trace_id, "stream_start", role=role)
+        session_id, user_id = _resolve_session_and_user(request, role, payload.session_id)
+        log_event(trace_id, "stream_start", role=role, session_id=session_id)
         try:
             (
                 tid,
@@ -577,7 +631,13 @@ def create_app(
                 refused,
                 rewritten_query,
                 chunk_stream,
-            ) = await svc.rag.prepare_and_stream(payload, trace_id=trace_id)
+            ) = await svc.rag.prepare_and_stream(
+                payload,
+                trace_id=trace_id,
+                role=role,
+                session_id=session_id,
+                user_id=user_id,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -637,12 +697,22 @@ def create_app(
                             ttft_ms=item.ttft_ms,
                             warnings=warnings,
                         )
+                        svc.rag.finalize_stream_trace(
+                            tid,
+                            answer=validated_text,
+                            refused=refused or blocked,
+                            used_citations=used_ids,
+                            warnings=warnings,
+                            prompt_tokens=item.prompt_tokens,
+                            completion_tokens=item.completion_tokens,
+                        )
                         yield _format_sse("done", done_payload)
                     elif item.text:
                         accumulated.append(item.text)
                         yield _format_sse("token", {"text": item.text})
             except InsufficientBalanceError as exc:
                 log_event(tid, "stream_402", role=role)
+                svc.rag.finalize_stream_trace(tid, answer="", refused=False, error="HTTP 402")
                 yield _format_sse(
                     "error",
                     {
@@ -654,6 +724,7 @@ def create_app(
                 )
             except IdempotencyConflictError as exc:
                 log_event(tid, "stream_409", role=role)
+                svc.rag.finalize_stream_trace(tid, answer="", refused=False, error="HTTP 409")
                 yield _format_sse(
                     "error",
                     {
@@ -665,6 +736,9 @@ def create_app(
                 )
             except LLMClientError as exc:
                 log_event(tid, "stream_llm_error", role=role, status_code=exc.status_code)
+                svc.rag.finalize_stream_trace(
+                    tid, answer="", refused=False, error=f"LLMClientError({exc.status_code})"
+                )
                 yield _format_sse(
                     "error",
                     {
@@ -676,6 +750,9 @@ def create_app(
                 )
             except Exception as exc:
                 log_event(tid, "stream_error", role=role, error_type=type(exc).__name__)
+                svc.rag.finalize_stream_trace(
+                    tid, answer="", refused=False, error=type(exc).__name__
+                )
                 yield _format_sse(
                     "error",
                     {

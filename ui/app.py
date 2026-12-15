@@ -32,6 +32,8 @@ ROLE_DESCRIPTIONS: dict[str, str] = {
 def _init_session_state() -> None:
     if "client_id" not in st.session_state:
         st.session_state.client_id = f"ui-{uuid.uuid4().hex[:12]}"
+    if "session_id" not in st.session_state:
+        st.session_state.session_id = f"chat-{uuid.uuid4().hex[:12]}"
     if "user_role" not in st.session_state:
         st.session_state.user_role = "buyer"
     if "messages" not in st.session_state:
@@ -40,11 +42,14 @@ def _init_session_state() -> None:
         st.session_state.only_active = True
     if "top_n" not in st.session_state:
         st.session_state.top_n = 5
+    if "feedback_sent" not in st.session_state:
+        st.session_state.feedback_sent = {}
 
 
 def _base_headers() -> dict[str, str]:
     return {
         "X-Client-ID": st.session_state.client_id,
+        "X-Session-ID": st.session_state.session_id,
         "X-User-Role": st.session_state.user_role,
         "X-Trace-ID": uuid.uuid4().hex[:12],
     }
@@ -203,6 +208,32 @@ def fetch_recent_logs(limit: int = 30) -> tuple[dict[str, Any] | None, str | Non
         return None, f"Сетевая ошибка: {type(exc).__name__}"
 
 
+def submit_feedback(
+    trace_id: str,
+    score: int,
+    comment: str | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    try:
+        payload: dict[str, Any] = {
+            "trace_id": trace_id,
+            "score": score,
+            "session_id": st.session_state.session_id,
+        }
+        if comment:
+            payload["comment"] = comment
+        with httpx.Client(timeout=10.0) as client:
+            resp = client.post(
+                f"{BACKEND_URL}/feedback",
+                json=payload,
+                headers=_base_headers(),
+            )
+            if resp.is_success:
+                return resp.json(), None
+            return None, f"Ошибка ({resp.status_code}): {_extract_error_detail(resp)}"
+    except httpx.RequestError as exc:
+        return None, f"Сетевая ошибка: {type(exc).__name__}"
+
+
 def iter_sse_events(
     question: str,
     history: list[dict[str, str]],
@@ -214,6 +245,7 @@ def iter_sse_events(
         "history": history[-MAX_HISTORY_TURNS:],
         "only_active": only_active,
         "top_n": top_n,
+        "session_id": st.session_state.session_id,
     }
     timeout = httpx.Timeout(connect=10.0, read=STREAM_TIMEOUT_SEC, write=15.0, pool=10.0)
 
@@ -352,7 +384,11 @@ def render_sidebar(role_caps: dict[str, Any] | None) -> None:
             provider = stats.get("llm_provider", "-")
             configured = stats.get("llm_model_configured", False)
             status_suffix = "" if configured else " (проверьте .env)"
-            st.caption(f"Модель: `{model_name}` (`{provider}`){status_suffix}")
+            lf_state = "активен" if stats.get("langfuse_enabled") else "выключен"
+            st.caption(
+                f"Модель: `{model_name}` (`{provider}`){status_suffix} · "
+                f"Langfuse: `{lf_state}` · Сессия: `{st.session_state.session_id}`"
+            )
 
         can_ingest = (
             bool(role_caps.get("can_ingest"))
@@ -447,12 +483,39 @@ def render_sidebar(role_caps: dict[str, Any] | None) -> None:
             st.rerun()
         if st.button("Очистить историю чата", use_container_width=True):
             st.session_state.messages = []
+            st.session_state.session_id = f"chat-{uuid.uuid4().hex[:12]}"
+            st.session_state.feedback_sent = {}
+            st.rerun()
+
+
+def render_feedback_controls(trace_id: str | None, key_prefix: str) -> None:
+    if not trace_id:
+        return
+    existing = st.session_state.feedback_sent.get(trace_id)
+    if existing is not None:
+        label = "👍 Полезный ответ" if existing == 1 else "👎 Требует доработки"
+        st.caption(f"Ваша оценка: {label}")
+        return
+    c1, c2, _ = st.columns([1, 1, 6])
+    if c1.button("👍", key=f"{key_prefix}_up_{trace_id}", help="Ответ точный и полезный"):
+        res, err = submit_feedback(trace_id, 1)
+        if err:
+            st.error(err)
+        elif res:
+            st.session_state.feedback_sent[trace_id] = 1
+            st.rerun()
+    if c2.button("👎", key=f"{key_prefix}_down_{trace_id}", help="Ответ неточный или с ошибкой"):
+        res, err = submit_feedback(trace_id, -1)
+        if err:
+            st.error(err)
+        elif res:
+            st.session_state.feedback_sent[trace_id] = -1
             st.rerun()
 
 
 def render_chat_tab() -> None:
     """Render RAG chat history and streaming input."""
-    for msg in st.session_state.messages:
+    for idx, msg in enumerate(st.session_state.messages):
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
             if msg["role"] == "assistant":
@@ -460,6 +523,7 @@ def render_chat_tab() -> None:
                 render_metrics_and_warnings(
                     msg.get("trace_id"), msg.get("metrics"), msg.get("warnings")
                 )
+                render_feedback_controls(msg.get("trace_id"), key_prefix=f"hist_{idx}")
 
     question = st.chat_input("Задайте вопрос по базе знаний...")
     if not question:
@@ -548,6 +612,7 @@ def render_chat_tab() -> None:
                 "warnings": warnings,
             }
         )
+        render_feedback_controls(trace_id, key_prefix="live")
 
 
 def render_refunds_tab() -> None:

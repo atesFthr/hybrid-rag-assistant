@@ -49,7 +49,7 @@ class Settings(BaseSettings):
     max_tokens_output: int = Field(default=1500, ge=64, le=32768)
     llm_temperature: float = Field(default=0.1, ge=0.0, le=1.5)
     llm_timeout_sec: float = Field(
-        default=30.0,
+        default=90.0,
         ge=5.0,
         le=300.0,
         validation_alias=AliasChoices("LLM_TIMEOUT_SEC", "LLM_TIMEOUT_SECONDS"),
@@ -96,6 +96,23 @@ class Settings(BaseSettings):
 
     # Frontend -> Backend URL
     backend_url: str = "http://localhost:8000"
+
+    # Optional Langfuse observability (auto-enabled when keys are set, disabled if empty or false)
+    langfuse_enabled: bool | None = None
+    langfuse_public_key: str = ""
+    langfuse_secret_key: SecretStr = SecretStr("")
+    langfuse_base_url: str = Field(
+        default="https://cloud.langfuse.com",
+        validation_alias=AliasChoices("LANGFUSE_BASE_URL", "LANGFUSE_HOST"),
+    )
+
+    def is_langfuse_active(self) -> bool:
+        """Return True when Langfuse tracing is enabled and both API keys are configured."""
+        if self.langfuse_enabled is False:
+            return False
+        return bool(
+            self.langfuse_public_key.strip() and self.langfuse_secret_key.get_secret_value().strip()
+        )
 
     @model_validator(mode="after")
     def ensure_writable_storage(self) -> "Settings":

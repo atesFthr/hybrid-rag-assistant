@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -245,4 +246,42 @@ async def test_llm_client_reuses_same_idempotency_key_across_429_retries(
     second_headers = mock_create.call_args_list[1].kwargs["extra_headers"]
     assert first_headers["Idempotency-Key"] == second_headers["Idempotency-Key"]
     assert first_headers["Idempotency-Key"] == result.idempotency_key
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_llm_client_recovers_from_timeout_and_inflight_409(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openai import APITimeoutError
+
+    settings = _make_settings(tmp_path, max_retries=2)
+    client = AsyncLLMClient(settings)
+    sleep_calls: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(client, "_backoff_delay", lambda _attempt: 0.5)
+
+    timeout_exc = APITimeoutError(request=httpx.Request("POST", "https://limitdeckai.ru/v1"))
+    fake_response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="Готово [1]"))],
+        usage=SimpleNamespace(prompt_tokens=10, completion_tokens=4, total_tokens=14),
+    )
+    mock_create = AsyncMock(
+        side_effect=[
+            timeout_exc,
+            _make_api_status_error(409, "in_flight"),
+            fake_response,
+        ]
+    )
+    client._client.chat.completions.create = mock_create  # type: ignore[method-assign]
+
+    result = await client.complete([{"role": "user", "content": "ping"}])
+    assert result.content == "Готово [1]"
+    assert mock_create.await_count == 3
+    assert sleep_calls == [3.0, 6.0]
     await client.close()

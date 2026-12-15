@@ -335,3 +335,187 @@ def test_query_logs_rewrite_prompt_dynamic_prompt_and_used_chunks(tmp_path: Path
     assert "stream_complete" in by_stage
     assert by_stage["stream_complete"]["used_citations"] == [1]
     assert by_stage["stream_complete"]["used_chunks"][0]["doc_id"] == "notes"
+
+
+def test_langfuse_tracer_noop_masking_and_feedback_endpoint(tmp_path: Path) -> None:
+    from src.langfuse_tracer import LangfuseTracer, _mask_payload
+
+    # 1. Secret masking on payloads before leaving backend
+    masked = _mask_payload({"prompt": "key=ldai_secret123456", "nested": ["sk-test1234567890abcd"]})
+    assert masked["prompt"] == "key=[REDACTED_KEY]"
+    assert masked["nested"][0] == "[REDACTED_KEY]"
+
+    # 2. Disabled tracer behaves as clean No-Op
+    client, _ = _create_test_client(tmp_path)
+    stats = client.get("/stats").json()
+    assert stats["langfuse_enabled"] is False
+
+    fb_disabled = client.post(
+        "/feedback",
+        json={"trace_id": "trace-fb-01", "score": 1, "comment": "Точно"},
+        headers={"X-User-Role": "buyer"},
+    )
+    assert fb_disabled.status_code == 200
+    assert fb_disabled.json() == {"ok": True, "trace_id": "trace-fb-01", "langfuse_synced": False}
+
+    # 3. Fake Langfuse client captures observations, TTFT, finish, and feedback score
+    recorded_obs: list[dict[str, Any]] = []
+    recorded_scores: list[dict[str, Any]] = []
+
+    class FakeSpan:
+        def __init__(self, name: str, as_type: str, **kwargs: Any) -> None:
+            self.data = {"name": name, "as_type": as_type, **kwargs, "ended": False}
+            recorded_obs.append(self.data)
+
+        def start_observation(self, *, name: str, as_type: str = "span", **kwargs: Any) -> Any:
+            return FakeSpan(name, as_type, **kwargs)
+
+        def update(self, **kwargs: Any) -> None:
+            self.data.update(kwargs)
+
+        def score_trace(self, **kwargs: Any) -> None:
+            recorded_scores.append(kwargs)
+
+        def end(self) -> None:
+            self.data["ended"] = True
+
+    class FakeLangfuseClient:
+        def auth_check(self) -> bool:
+            return True
+
+        def start_observation(self, *, name: str, as_type: str = "span", **kwargs: Any) -> FakeSpan:
+            return FakeSpan(name, as_type, **kwargs)
+
+        def create_score(self, **kwargs: Any) -> None:
+            recorded_scores.append(kwargs)
+
+        def flush(self) -> None:
+            pass
+
+        def shutdown(self) -> None:
+            pass
+
+    cfg = Settings(
+        _env_file=None,
+        qdrant_path=tmp_path / "lf_q",
+        bm25_path=tmp_path / "lf_bm25.pkl",
+        registry_path=tmp_path / "lf_reg.json",
+        refunds_path=tmp_path / "lf_ref.jsonl",
+        log_file_path=tmp_path / "lf_app.jsonl",
+    )
+    tracer = LangfuseTracer(cfg, client_override=FakeLangfuseClient())
+    assert tracer.check_auth() is True
+
+    session = tracer.start_trace(app_trace_id="trace-lf-1", question="Лимит?", role="buyer")
+    session.record_retrieval(
+        query="Лимит?",
+        candidates=[{"rank": 1, "doc_id": "notes", "rerank_score": 0.9}],
+        passed_confidence_gate=True,
+        rerank_min_score=0.2,
+    )
+    session.start_generation(
+        model="test-model",
+        system_prompt="SYS",
+        dynamic_prompt="DYN",
+        temperature=0.1,
+        max_tokens=500,
+    )
+    session.mark_first_token()
+    session.finish_generation(output_text="Ответ [1]", prompt_tokens=10, completion_tokens=5)
+    session.finish(answer="Ответ [1]", refused=False, used_citations=[1])
+    assert tracer.record_user_feedback(app_trace_id="trace-lf-1", score=1) is True
+
+    names = [o["name"] for o in recorded_obs]
+    assert names == ["rag_query", "hybrid_retrieve", "confidence_gate", "rag_generate"]
+    assert all(o["ended"] for o in recorded_obs)
+    assert "completion_start_time" in recorded_obs[-1]
+    assert any(s["name"] == "user_feedback" and s["value"] == 1.0 for s in recorded_scores)
+
+
+def test_langfuse_session_id_and_user_id_propagation(tmp_path: Path) -> None:
+    from langfuse import Langfuse
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExportResult
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from src.langfuse_tracer import LangfuseTracer
+
+    class _NoopSpanExporter:
+        def export(self, _spans: Any) -> SpanExportResult:
+            return SpanExportResult.SUCCESS
+
+        def shutdown(self) -> None:
+            pass
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    otel_lf = Langfuse(
+        public_key="pk-test",
+        secret_key="sk-test",
+        tracer_provider=provider,
+        span_exporter=_NoopSpanExporter(),  # type: ignore[arg-type]
+    )
+
+    cfg = Settings(
+        _env_file=None,
+        qdrant_path=tmp_path / "s_q",
+        bm25_path=tmp_path / "s_bm25.pkl",
+        registry_path=tmp_path / "s_reg.json",
+        refunds_path=tmp_path / "s_ref.jsonl",
+        log_file_path=tmp_path / "s_app.jsonl",
+    )
+    tracer = LangfuseTracer(cfg, client_override=otel_lf)
+    sess = tracer.start_trace(
+        app_trace_id="trace-sess-1",
+        question="Какие лимиты?",
+        role="buyer",
+        endpoint="/query/stream",
+        session_id="chat-sess-99",
+        user_id="buyer:ui-client-1",
+    )
+    sess.record_retrieval(
+        query="Какие лимиты?",
+        candidates=[{"rank": 1, "doc_id": "notes", "rerank_score": 0.9}],
+        passed_confidence_gate=True,
+        rerank_min_score=0.2,
+    )
+    sess.start_generation(
+        model="test-model",
+        system_prompt="SYS",
+        dynamic_prompt="DYN",
+        temperature=0.1,
+        max_tokens=200,
+    )
+    sess.mark_first_token()
+    sess.finish_generation(output_text="Лимит 30 RPM [1]", prompt_tokens=12, completion_tokens=6)
+    sess.finish(answer="Лимит 30 RPM [1]", refused=False, used_citations=[1])
+
+    spans = exporter.get_finished_spans()
+    assert len(spans) == 4
+    for sp in spans:
+        attrs = dict(sp.attributes or {})
+        assert attrs.get("session.id") == "chat-sess-99"
+        assert attrs.get("user.id") == "buyer:ui-client-1"
+        assert attrs.get("langfuse.trace.tags") == ("role:buyer",)
+
+    # Verify API /query/stream + /feedback log session_id
+    client, log_path = _create_test_client(tmp_path / "api")
+    resp = client.post(
+        "/query/stream",
+        json={"question": "Лимит RPM?", "session_id": "chat-api-42"},
+        headers={"X-User-Role": "seller", "X-Trace-ID": "tr-sess-42"},
+    )
+    assert resp.status_code == 200
+    fb = client.post(
+        "/feedback",
+        json={"trace_id": "tr-sess-42", "score": 1, "session_id": "chat-api-42"},
+        headers={"X-User-Role": "seller"},
+    )
+    assert fb.status_code == 200
+    lines = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln]
+    assert any(
+        e.get("stage") == "stream_start" and e.get("session_id") == "chat-api-42" for e in lines
+    )
+    assert any(
+        e.get("stage") == "user_feedback" and e.get("session_id") == "chat-api-42" for e in lines
+    )

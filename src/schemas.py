@@ -51,6 +51,7 @@ class QueryRequest(BaseModel):
     history: list[ChatMessage] = Field(default_factory=list, max_length=6)
     only_active: bool = True
     top_n: int = Field(default=5, ge=1, le=10)
+    session_id: str | None = Field(default=None, min_length=1, max_length=200)
 
     @model_validator(mode="after")
     def validate_total_history_length(self) -> "QueryRequest":
@@ -123,6 +124,24 @@ class StatsResponse(BaseModel):
     llm_model_configured: bool
     embedding_model: str
     reranker_model: str
+    langfuse_enabled: bool = False
+
+
+class FeedbackRequest(BaseModel):
+    """User satisfaction score linked to a specific RAG trace_id."""
+
+    trace_id: str = Field(min_length=4, max_length=64)
+    score: Literal[-1, 1]
+    comment: str | None = Field(default=None, max_length=500)
+    session_id: str | None = Field(default=None, min_length=1, max_length=200)
+
+
+class FeedbackResponse(BaseModel):
+    """Acknowledgement for persisted user feedback."""
+
+    ok: bool
+    trace_id: str
+    langfuse_synced: bool
 
 
 class RoleInfoResponse(BaseModel):

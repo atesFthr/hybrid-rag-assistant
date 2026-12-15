@@ -20,6 +20,7 @@ from src.generation.prompts import (
     build_rewrite_user_prompt,
 )
 from src.generation.validator import ResponseValidator
+from src.langfuse_tracer import LangfuseTracer, LangfuseTraceSession
 from src.retrieval.hybrid import HybridRetriever
 from src.schemas import (
     ChatMessage,
@@ -139,11 +140,14 @@ class RAGService:
         retriever: HybridRetriever,
         llm_client: LLMClientProtocol,
         validator: ResponseValidator | None = None,
+        langfuse_tracer: LangfuseTracer | None = None,
     ) -> None:
         self.settings = settings
         self.retriever = retriever
         self.llm_client = llm_client
         self.validator = validator or ResponseValidator(canary_token=settings.canary_token or None)
+        self.langfuse_tracer = langfuse_tracer or LangfuseTracer(settings)
+        self._active_langfuse_sessions: dict[str, LangfuseTraceSession] = {}
         self._graph = self._build_graph()
 
     def _is_confident(self, chunks: list[RetrievedChunk]) -> bool:
@@ -183,6 +187,14 @@ class RAGService:
                 rewrite_input_prompt=rw_user_prompt,
                 rewritten_query=rewritten,
             )
+            if lf := self._active_langfuse_sessions.get(state["trace_id"]):
+                lf.record_rewrite(
+                    model=rewrite_model,
+                    input_prompt=rw_user_prompt,
+                    rewritten_query=rewritten,
+                    prompt_tokens=res.prompt_tokens,
+                    completion_tokens=res.completion_tokens,
+                )
             return {
                 "rewritten_query": rewritten,
                 "prompt_tokens": state["prompt_tokens"] + res.prompt_tokens,
@@ -195,11 +207,19 @@ class RAGService:
                 only_active=state["only_active"],
                 top_k_final=state["top_n"],
             )
+            candidates = summarize_candidates(hits)
             log_event(
                 state["trace_id"],
                 "retrieve",
-                candidates=summarize_candidates(hits),
+                candidates=candidates,
             )
+            if lf := self._active_langfuse_sessions.get(state["trace_id"]):
+                lf.record_retrieval(
+                    query=state["rewritten_query"],
+                    candidates=candidates,
+                    passed_confidence_gate=self._is_confident(hits),
+                    rerank_min_score=self.settings.rerank_min_score,
+                )
             return {"retrieved": hits}
 
         def route_by_confidence(state: RAGState) -> Literal["refuse", "generate"]:
@@ -230,12 +250,29 @@ class RAGService:
                 {"role": "system", "content": RAG_SYSTEM_PROMPT},
                 {"role": "user", "content": user_prompt},
             ]
+            lf = self._active_langfuse_sessions.get(state["trace_id"])
+            if lf is not None:
+                lf.start_generation(
+                    model=self.settings.llm_model,
+                    system_prompt=RAG_SYSTEM_PROMPT,
+                    dynamic_prompt=user_prompt,
+                    temperature=self.settings.llm_temperature,
+                    max_tokens=self.settings.max_tokens_output,
+                )
             res = await self.llm_client.complete(
                 messages,
                 temperature=self.settings.llm_temperature,
                 max_tokens=self.settings.max_tokens_output,
             )
             validation = self.validator.validate(res.content, max_source_id=len(chunks))
+            if lf is not None:
+                lf.finish_generation(
+                    output_text=validation.answer,
+                    prompt_tokens=res.prompt_tokens,
+                    completion_tokens=res.completion_tokens,
+                    warnings=validation.warnings,
+                    blocked=validation.blocked,
+                )
             citations = [] if validation.blocked else _chunks_to_citations(chunks)
             return {
                 "refused": validation.blocked,
@@ -268,10 +305,24 @@ class RAGService:
         self,
         request: QueryRequest,
         trace_id: str | None = None,
+        *,
+        role: str = "buyer",
+        session_id: str | None = None,
+        user_id: str | None = None,
     ) -> QueryResponse:
         """Run full RAG graph and return structured QueryResponse."""
         tid = trace_id or generate_trace_id()
         t0 = time.perf_counter()
+        eff_session_id = session_id or request.session_id
+        lf_session = self.langfuse_tracer.start_trace(
+            app_trace_id=tid,
+            question=request.question,
+            role=role,
+            endpoint="/query",
+            session_id=eff_session_id,
+            user_id=user_id,
+        )
+        self._active_langfuse_sessions[tid] = lf_session
         initial_state: RAGState = {
             "trace_id": tid,
             "question": request.question,
@@ -288,7 +339,18 @@ class RAGService:
             "completion_tokens": 0,
             "ttft_ms": None,
         }
-        final_state = await self._graph.ainvoke(initial_state)
+        try:
+            final_state = await self._graph.ainvoke(initial_state)
+        except Exception as exc:
+            lf_session.finish(
+                answer="",
+                refused=False,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            raise
+        finally:
+            self._active_langfuse_sessions.pop(tid, None)
+
         total_ms = int((time.perf_counter() - t0) * 1000)
 
         rewritten = (
@@ -322,6 +384,12 @@ class RAGService:
             completion_tokens=metrics.completion_tokens,
             warnings=final_state["validation_warnings"],
         )
+        lf_session.finish(
+            answer=final_state["answer"],
+            refused=final_state["refused"],
+            used_citations=used_ids,
+            warnings=final_state["validation_warnings"],
+        )
         return QueryResponse(
             trace_id=tid,
             answer=final_state["answer"],
@@ -332,112 +400,219 @@ class RAGService:
             metrics=metrics,
         )
 
+    def finalize_stream_trace(
+        self,
+        trace_id: str,
+        *,
+        answer: str,
+        refused: bool,
+        used_citations: list[int] | None = None,
+        warnings: list[str] | None = None,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        error: str | None = None,
+    ) -> None:
+        """Close an active streaming Langfuse trace with validated output and scores."""
+        lf_session = self._active_langfuse_sessions.pop(trace_id, None)
+        if lf_session is None:
+            return
+        if not refused and error is None:
+            lf_session.finish_generation(
+                output_text=answer,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                warnings=warnings,
+                blocked=False,
+            )
+        elif refused and warnings:
+            lf_session.finish_generation(
+                output_text=answer,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                warnings=warnings,
+                blocked=True,
+            )
+        lf_session.finish(
+            answer=answer,
+            refused=refused,
+            used_citations=used_citations,
+            warnings=warnings,
+            error=error,
+        )
+
     async def prepare_and_stream(
         self,
         request: QueryRequest,
         trace_id: str | None = None,
+        *,
+        role: str = "buyer",
+        session_id: str | None = None,
+        user_id: str | None = None,
     ) -> tuple[str, list[Citation], bool, str | None, AsyncIterator[StreamEvent]]:
         """Run rewrite + async retrieve + confidence gate, then stream tokens + metrics."""
         tid = trace_id or generate_trace_id()
         t_start = time.perf_counter()
+        eff_session_id = session_id or request.session_id
+        lf_session = self.langfuse_tracer.start_trace(
+            app_trace_id=tid,
+            question=request.question,
+            role=role,
+            endpoint="/query/stream",
+            session_id=eff_session_id,
+            user_id=user_id,
+        )
         rewrite_prompt_tokens = 0
         rewrite_completion_tokens = 0
         rewritten_query = request.question
 
-        if request.history:
-            rw_user_prompt = build_rewrite_user_prompt(request.question, request.history)
-            rw_messages: list[ChatCompletionMessageParam] = [
-                {"role": "system", "content": QUERY_REWRITE_SYSTEM},
-                {"role": "user", "content": rw_user_prompt},
-            ]
-            rewrite_model = self.settings.rewrite_model or self.settings.llm_model
-            rw = await self.llm_client.complete(
-                rw_messages,
-                model=self.settings.rewrite_model or None,
-                temperature=0.0,
-                max_tokens=128,
-            )
-            rewritten_query = rw.content.strip() or request.question
-            rewrite_prompt_tokens = rw.prompt_tokens
-            rewrite_completion_tokens = rw.completion_tokens
-            log_event(
-                tid,
-                "rewrite_query",
-                model=rewrite_model,
-                original_question=request.question,
-                rewrite_input_prompt=rw_user_prompt,
-                rewritten_query=rewritten_query,
-            )
-        else:
-            log_event(
-                tid,
-                "rewrite_skipped",
-                reason="empty_history",
-                original_question=request.question,
-            )
-
-        hits = await self.retriever.retrieve_and_rerank(
-            rewritten_query,
-            only_active=request.only_active,
-            top_k_final=request.top_n,
-        )
-        log_event(
-            tid,
-            "retrieve",
-            candidates=summarize_candidates(hits),
-        )
-        rewritten_out = rewritten_query if rewritten_query != request.question else None
-
-        if not self._is_confident(hits):
-            log_event(tid, "refuse", reason="below_rerank_min_score")
-
-            async def _refusal_stream() -> AsyncIterator[StreamEvent]:
-                yield StreamEvent(kind="delta", text=REFUSAL_MESSAGE)
-                yield StreamEvent(
-                    kind="done",
-                    prompt_tokens=rewrite_prompt_tokens,
-                    completion_tokens=rewrite_completion_tokens,
-                    total_tokens=rewrite_prompt_tokens + rewrite_completion_tokens,
-                    total_ms=round((time.perf_counter() - t_start) * 1000.0, 2),
+        try:
+            if request.history:
+                rw_user_prompt = build_rewrite_user_prompt(request.question, request.history)
+                rw_messages: list[ChatCompletionMessageParam] = [
+                    {"role": "system", "content": QUERY_REWRITE_SYSTEM},
+                    {"role": "user", "content": rw_user_prompt},
+                ]
+                rewrite_model = self.settings.rewrite_model or self.settings.llm_model
+                rw = await self.llm_client.complete(
+                    rw_messages,
+                    model=self.settings.rewrite_model or None,
+                    temperature=0.0,
+                    max_tokens=128,
+                )
+                rewritten_query = rw.content.strip() or request.question
+                rewrite_prompt_tokens = rw.prompt_tokens
+                rewrite_completion_tokens = rw.completion_tokens
+                log_event(
+                    tid,
+                    "rewrite_query",
+                    model=rewrite_model,
+                    original_question=request.question,
+                    rewrite_input_prompt=rw_user_prompt,
+                    rewritten_query=rewritten_query,
+                )
+                lf_session.record_rewrite(
+                    model=rewrite_model,
+                    input_prompt=rw_user_prompt,
+                    rewritten_query=rewritten_query,
+                    prompt_tokens=rw.prompt_tokens,
+                    completion_tokens=rw.completion_tokens,
+                )
+            else:
+                log_event(
+                    tid,
+                    "rewrite_skipped",
+                    reason="empty_history",
+                    original_question=request.question,
                 )
 
-            return tid, [], True, rewritten_out, _refusal_stream()
+            hits = await self.retriever.retrieve_and_rerank(
+                rewritten_query,
+                only_active=request.only_active,
+                top_k_final=request.top_n,
+            )
+            candidates = summarize_candidates(hits)
+            log_event(
+                tid,
+                "retrieve",
+                candidates=candidates,
+            )
+            passed_gate = self._is_confident(hits)
+            lf_session.record_retrieval(
+                query=rewritten_query,
+                candidates=candidates,
+                passed_confidence_gate=passed_gate,
+                rerank_min_score=self.settings.rerank_min_score,
+            )
+            rewritten_out = rewritten_query if rewritten_query != request.question else None
 
-        citations = _chunks_to_citations(hits)
-        user_prompt = build_rag_user_prompt(request.question, hits)
-        log_event(
-            tid,
-            "llm_prompt",
-            model=self.settings.llm_model,
-            sources_count=len(hits),
-            dynamic_prompt=user_prompt,
-        )
-        gen_messages: list[ChatCompletionMessageParam] = [
-            {"role": "system", "content": RAG_SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ]
-        raw_stream = self.llm_client.stream_tokens(
-            gen_messages,
-            temperature=self.settings.llm_temperature,
-            max_tokens=self.settings.max_tokens_output,
-        )
+            if not passed_gate:
+                log_event(tid, "refuse", reason="below_rerank_min_score")
+                lf_session.finish(answer=REFUSAL_MESSAGE, refused=True)
 
-        async def _instrumented_stream() -> AsyncIterator[StreamEvent]:
-            async for ev in raw_stream:
-                if ev.kind == "done":
-                    total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
-                    p_tok = rewrite_prompt_tokens + ev.prompt_tokens
-                    c_tok = rewrite_completion_tokens + ev.completion_tokens
+                async def _refusal_stream() -> AsyncIterator[StreamEvent]:
+                    yield StreamEvent(kind="delta", text=REFUSAL_MESSAGE)
                     yield StreamEvent(
                         kind="done",
-                        prompt_tokens=p_tok,
-                        completion_tokens=c_tok,
-                        total_tokens=p_tok + c_tok,
-                        ttft_ms=ev.ttft_ms,
-                        total_ms=total_ms,
+                        prompt_tokens=rewrite_prompt_tokens,
+                        completion_tokens=rewrite_completion_tokens,
+                        total_tokens=rewrite_prompt_tokens + rewrite_completion_tokens,
+                        total_ms=round((time.perf_counter() - t_start) * 1000.0, 2),
                     )
-                else:
-                    yield ev
+
+                return tid, [], True, rewritten_out, _refusal_stream()
+
+            citations = _chunks_to_citations(hits)
+            user_prompt = build_rag_user_prompt(request.question, hits)
+            log_event(
+                tid,
+                "llm_prompt",
+                model=self.settings.llm_model,
+                sources_count=len(hits),
+                dynamic_prompt=user_prompt,
+            )
+            lf_session.start_generation(
+                model=self.settings.llm_model,
+                system_prompt=RAG_SYSTEM_PROMPT,
+                dynamic_prompt=user_prompt,
+                temperature=self.settings.llm_temperature,
+                max_tokens=self.settings.max_tokens_output,
+            )
+            gen_messages: list[ChatCompletionMessageParam] = [
+                {"role": "system", "content": RAG_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ]
+            raw_stream = self.llm_client.stream_tokens(
+                gen_messages,
+                temperature=self.settings.llm_temperature,
+                max_tokens=self.settings.max_tokens_output,
+            )
+        except Exception as exc:
+            lf_session.finish(
+                answer="",
+                refused=False,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            raise
+
+        self._active_langfuse_sessions[tid] = lf_session
+
+        async def _instrumented_stream() -> AsyncIterator[StreamEvent]:
+            chunks_text: list[str] = []
+            gen_p = 0
+            gen_c = 0
+            try:
+                async for ev in raw_stream:
+                    if ev.kind == "done":
+                        gen_p = ev.prompt_tokens
+                        gen_c = ev.completion_tokens
+                        total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+                        p_tok = rewrite_prompt_tokens + gen_p
+                        c_tok = rewrite_completion_tokens + gen_c
+                        yield StreamEvent(
+                            kind="done",
+                            prompt_tokens=p_tok,
+                            completion_tokens=c_tok,
+                            total_tokens=p_tok + c_tok,
+                            ttft_ms=ev.ttft_ms,
+                            total_ms=total_ms,
+                        )
+                    else:
+                        if ev.text:
+                            lf_session.mark_first_token()
+                            chunks_text.append(ev.text)
+                        yield ev
+            finally:
+                # If caller consumed stream without calling finalize_stream_trace, close trace cleanly
+                if tid in self._active_langfuse_sessions:
+                    raw_text = "".join(chunks_text)
+                    self.finalize_stream_trace(
+                        tid,
+                        answer=raw_text,
+                        refused=False,
+                        used_citations=extract_used_citations(raw_text, len(citations)),
+                        prompt_tokens=gen_p,
+                        completion_tokens=gen_c,
+                    )
 
         return tid, citations, False, rewritten_out, _instrumented_stream()
 
